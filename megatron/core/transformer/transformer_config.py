@@ -1911,6 +1911,12 @@ class TransformerConfig(ModelParallelConfig):
                 f"tensor-parallel size, got {self.tensor_model_parallel_size}."
             )
 
+    def recompute_selected(self, module_name: str) -> bool:
+        """Whether ``module_name`` is selected for selective recompute."""
+        return self.recompute_granularity == "selective" and module_name in (
+            self.recompute_modules or []
+        )
+
     def __post_init__(self):
         """Python dataclass method that is used to modify attributes after initialization.
         See https://docs.python.org/3/library/dataclasses.html#post-init-processing for more

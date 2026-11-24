@@ -22,6 +22,7 @@ except ImportError:
     from megatron.core.telemetry.fallbacks import managed_span as _otel_managed_span
 
 from megatron.core import parallel_state, tensor_parallel
+from megatron.core.activation_policy import CheckpointStrategy
 from megatron.core.dist_checkpointing.mapping import ShardedStateDict
 from megatron.core.dist_checkpointing.utils import apply_prefix_mapping
 from megatron.core.enums import Fp8Recipe
@@ -566,6 +567,14 @@ class _TransformerLayer(GraphableMegatronModule, BaseTransformerLayer, TwoStageA
             if "_forward_post_mlp" in vars(klass):
                 self._legacy_forward_post_mlp = klass._forward_post_mlp
                 break
+
+    def activation_strategies(self) -> list:
+        """Selective ``"mlp"`` recompute checkpoints the MLP (a child-module point), keeping its
+        output; MoE layers recompute through their own ``"moe"`` selection instead."""
+        activation_strategies = []
+        if self.recompute_mlp:
+            activation_strategies.append(CheckpointStrategy(self.mlp))
+        return activation_strategies
 
     def init_backward_dw_wrapper(self):
         """Initialize ``self.backward_dw_wrapper`` for delayed-wgrad scheduling.
@@ -1525,13 +1534,10 @@ class _TransformerLayer(GraphableMegatronModule, BaseTransformerLayer, TwoStageA
             moe_kwargs["packed_seq_params"] = packed_seq_params
 
         if self.recompute_mlp:
-            mlp_output_with_bias = precision_aware_checkpoint(
-                apply_module(self.mlp),
-                self.config,
-                self.pg_collection.tp,
-                pre_mlp_layernorm_output,
-                padding_mask=padding_mask,
-                **moe_kwargs,
+            # Checkpointed by the layer's CheckpointStrategy on self.mlp; recompute takes
+            # precedence over chunking.
+            mlp_output_with_bias = apply_module(self.mlp)(
+                pre_mlp_layernorm_output, padding_mask=padding_mask, **moe_kwargs
             )
         elif should_chunk_mlp_for_prefill or should_chunk_mlp_for_training:
             mlp_output_with_bias = self._run_mlp_in_chunks(

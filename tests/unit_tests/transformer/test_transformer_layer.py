@@ -8,6 +8,7 @@ import pytest
 import torch
 
 from megatron.core import parallel_state
+from megatron.core.activation_policy import CheckpointStrategy, has_strategy
 from megatron.core.dist_checkpointing.mapping import ShardedObject, ShardedTensor
 from megatron.core.fusions.fused_bias_dropout import get_bias_dropout_add
 from megatron.core.inference.contexts import StaticInferenceContext
@@ -123,6 +124,22 @@ class TestParallelTransformerLayer:
 
         num_weights = sum([p.numel() for p in parallel_transformer_layer.parameters()])
         assert num_weights == 1884
+
+    def test_mlp_recompute_is_an_activation_strategy(self):
+        assert not has_strategy(
+            self.parallel_transformer_layer, self.parallel_transformer_layer.mlp, CheckpointStrategy
+        )
+        config = TransformerConfig(
+            num_layers=2,
+            hidden_size=12,
+            num_attention_heads=4,
+            use_cpu_initialization=True,
+            recompute_granularity="selective",
+            recompute_modules=["mlp"],
+        )
+        layer = TransformerLayer(config, get_gpt_layer_with_transformer_engine_submodules())
+        assert layer.recompute_mlp
+        assert has_strategy(layer, layer.mlp, CheckpointStrategy)
 
     @pytest.mark.parametrize("threshold, is_hash_layer", [(None, False), (0, False), (2, True)])
     def test_function_moe_builder_receives_hash_layer_threshold(self, threshold, is_hash_layer):
