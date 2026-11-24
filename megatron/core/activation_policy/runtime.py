@@ -260,8 +260,8 @@ def run_point(owner: torch.nn.Module, point, forward: Callable, recompute: Calla
 
 
 def has_strategy(owner: torch.nn.Module, point, strategy_type: type) -> bool:
-    """Whether ``point`` of ``owner`` has a strategy of ``strategy_type`` installed (for tests and
-    diagnostics; model code does not depend on which strategies are installed)."""
+    """Whether ``point`` of ``owner`` has a strategy of ``strategy_type`` installed (for tests,
+    diagnostics, and in-module fallbacks that must stay off once a strategy covers the point)."""
     installed = _installed(owner)
     strategies = installed.strategies.get(point, ()) if installed is not None else ()
     return any(isinstance(strategy, strategy_type) for strategy in strategies)

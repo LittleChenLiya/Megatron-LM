@@ -8,12 +8,17 @@ import pytest
 import torch
 
 from megatron.core import parallel_state
-from megatron.core.activation_policy import CheckpointStrategy, has_strategy
+from megatron.core.activation_policy import (
+    CheckpointStrategy,
+    CheckpointWithoutOutputStrategy,
+    has_strategy,
+)
 from megatron.core.dist_checkpointing.mapping import ShardedObject, ShardedTensor
 from megatron.core.fusions.fused_bias_dropout import get_bias_dropout_add
 from megatron.core.inference.contexts import StaticInferenceContext
 from megatron.core.inference.utils import InferenceMode
 from megatron.core.models.gpt.gpt_layer_specs import (
+    get_gpt_layer_local_submodules,
     get_gpt_layer_with_transformer_engine_spec,
     get_gpt_layer_with_transformer_engine_submodules,
 )
@@ -140,6 +145,52 @@ class TestParallelTransformerLayer:
         layer = TransformerLayer(config, get_gpt_layer_with_transformer_engine_submodules())
         assert layer.recompute_mlp
         assert has_strategy(layer, layer.mlp, CheckpointStrategy)
+
+    def test_layernorm_recompute_is_an_activation_strategy_and_matches(self):
+        def build(recompute_modules):
+            model_parallel_cuda_manual_seed(123)
+            recompute = {}
+            if recompute_modules:
+                recompute = dict(
+                    recompute_granularity="selective", recompute_modules=recompute_modules
+                )
+            config = TransformerConfig(
+                num_layers=2,
+                hidden_size=12,
+                num_attention_heads=4,
+                use_cpu_initialization=True,
+                hidden_dropout=0.0,
+                attention_dropout=0.0,
+                **recompute,
+            )
+            # The local spec has separate norm modules (the TE spec fuses them into the linears).
+            return TransformerLayer(config, get_gpt_layer_local_submodules()).cuda()
+
+        def run(layer):
+            x = torch.randn(
+                32, 2, 12, device="cuda", generator=torch.Generator("cuda").manual_seed(0)
+            )
+            x.requires_grad_(True)
+            mask = torch.ones((1, 1, 32, 32), dtype=bool, device="cuda")
+            output, _ = layer(x, attention_mask=mask)
+            output.sum().backward()
+            grads = {name: p.grad.clone() for name, p in layer.named_parameters()}
+            return output.detach(), x.grad, grads
+
+        reference = build(None)
+        layer = build(["layernorm"])
+        layer.load_state_dict(reference.state_dict())
+        for norm in (layer.input_layernorm, layer.pre_mlp_layernorm):
+            assert has_strategy(layer, norm, CheckpointWithoutOutputStrategy)
+        ref_out, ref_dx, ref_grads = run(reference)
+        out, dx, grads = run(layer)
+        # The norm outputs went through the strategies, not the in-layer checkpoint.
+        assert not hasattr(layer, "input_layernorm_checkpoint")
+        assert not hasattr(layer, "pre_mlp_norm_checkpoint")
+        assert torch.equal(out, ref_out)
+        assert torch.equal(dx, ref_dx)
+        for name, grad in ref_grads.items():
+            assert torch.equal(grads[name], grad), name
 
     @pytest.mark.parametrize("threshold, is_hash_layer", [(None, False), (0, False), (2, True)])
     def test_function_moe_builder_receives_hash_layer_threshold(self, threshold, is_hash_layer):

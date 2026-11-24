@@ -22,7 +22,12 @@ except ImportError:
     from megatron.core.telemetry.fallbacks import managed_span as _otel_managed_span
 
 from megatron.core import parallel_state, tensor_parallel
-from megatron.core.activation_policy import CheckpointStrategy
+from megatron.core.activation_policy import (
+    CheckpointStrategy,
+    CheckpointWithoutOutputStrategy,
+    Event,
+    has_strategy,
+)
 from megatron.core.dist_checkpointing.mapping import ShardedStateDict
 from megatron.core.dist_checkpointing.utils import apply_prefix_mapping
 from megatron.core.enums import Fp8Recipe
@@ -569,12 +574,70 @@ class _TransformerLayer(GraphableMegatronModule, BaseTransformerLayer, TwoStageA
                 break
 
     def activation_strategies(self) -> list:
-        """Selective ``"mlp"`` recompute checkpoints the MLP (a child-module point), keeping its
-        output; MoE layers recompute through their own ``"moe"`` selection instead."""
+        """Selective ``"layernorm"`` recompute discards each norm's output and rebuilds it in
+        backward; the output is released when the branch output reaches the half's
+        bias-dropout-add (``_apply_self_attn_bda_step`` / ``_apply_mlp_bda_step``). Selective
+        ``"mlp"`` recompute checkpoints the MLP, keeping its output; MoE layers recompute through
+        their own ``"moe"`` selection instead."""
         activation_strategies = []
+        for norm, bda, returns_residual, is_mlp in (
+            (
+                self.input_layernorm,
+                self._apply_self_attn_bda_step,
+                self._input_layernorm_returns_residual,
+                False,
+            ),
+            (
+                self.pre_mlp_layernorm,
+                self._apply_mlp_bda_step,
+                self._pre_mlp_layernorm_returns_residual,
+                True,
+            ),
+        ):
+            if self._norm_recompute_strategy_applies(is_mlp=is_mlp):
+                activation_strategies.append(
+                    CheckpointWithoutOutputStrategy(
+                        norm, release_on=Event(bda, "enter"), retain_input_tensors=returns_residual
+                    )
+                )
         if self.recompute_mlp:
             activation_strategies.append(CheckpointStrategy(self.mlp))
         return activation_strategies
+
+    def _norm_recompute_strategy_applies(self, *, is_mlp: bool) -> bool:
+        """Whether the selected layernorm recompute of a half is installed as an activation
+        strategy rather than run by the in-layer checkpoint.
+
+        The in-layer checkpoint remains where other code drives the norm: a half with a residual
+        connection (wide residual, mHC) and Hybrid mHC wrappers replay it with their managers,
+        and for MoE layers EP overlap and TE CUDA-graph partial (``moe_router``) capture run the
+        pre-MLP norm and release its output themselves.
+        """
+        if not (self.recompute_pre_mlp_layernorm if is_mlp else self.recompute_input_layernorm):
+            return False
+        config = self.config
+        if getattr(config, "enable_mhc_connections", False):
+            return False
+        if is_mlp:
+            connection = self._get_residual_connection_for_mlp(operation="read")
+        else:
+            connection = self._get_residual_connection_for_self_attention(operation="read")
+        if connection is not None:
+            return False
+        if is_mlp and self.is_moe_layer:
+            if config.overlap_moe_expert_parallel_comm:
+                return False
+            if config.cuda_graph_impl == "transformer_engine" and (
+                CudaGraphModule.moe_router in (config.cuda_graph_modules or [])
+            ):
+                return False
+        return True
+
+    def _norm_recomputed_by_strategy(self, *, is_mlp: bool) -> bool:
+        """Whether a recompute strategy is installed on the half's norm (the in-layer checkpoint
+        then stays off)."""
+        norm = self.pre_mlp_layernorm if is_mlp else self.input_layernorm
+        return has_strategy(self, norm, CheckpointWithoutOutputStrategy)
 
     def init_backward_dw_wrapper(self):
         """Initialize ``self.backward_dw_wrapper`` for delayed-wgrad scheduling.
@@ -1056,7 +1119,7 @@ class _TransformerLayer(GraphableMegatronModule, BaseTransformerLayer, TwoStageA
             self.input_layernorm, IdentityOp
         )
         self._input_layernorm_checkpoint_active = (
-            self.recompute_input_layernorm
+            (self.recompute_input_layernorm and not self._norm_recomputed_by_strategy(is_mlp=False))
             or replay_input_layernorm
             or (mhc_recompute_manager is not None and self.mhc_checkpoint_input_layernorm)
         )
@@ -1243,7 +1306,10 @@ class _TransformerLayer(GraphableMegatronModule, BaseTransformerLayer, TwoStageA
             self.pre_mlp_layernorm, IdentityOp
         )
         checkpoint_pre_mlp_layernorm = (
-            self.recompute_pre_mlp_layernorm
+            (
+                self.recompute_pre_mlp_layernorm
+                and not self._norm_recomputed_by_strategy(is_mlp=True)
+            )
             or replay_pre_mlp_layernorm
             or (mhc_recompute_manager is not None and self.mhc_checkpoint_pre_mlp_layernorm)
         )
@@ -1703,7 +1769,7 @@ class _TransformerLayer(GraphableMegatronModule, BaseTransformerLayer, TwoStageA
         recompute_context = (
             residual_stream_recompute_context if residual_connection is not None else None
         )
-        if self.recompute_pre_mlp_layernorm:
+        if self.recompute_pre_mlp_layernorm and not self._norm_recomputed_by_strategy(is_mlp=True):
             # discard the output of the pre-mlp layernorm and register the recompute
             # as a gradient hook of mlp_output_with_bias[0]
             self.pre_mlp_norm_checkpoint.discard_output_and_register_recompute(
